@@ -14,6 +14,13 @@ SPOILER_MEDIA_FIELDS = {
     ContentType.VIDEO: "video",
     ContentType.ANIMATION: "animation",
 }
+# media that carries a caption and can be re-sent by file_id
+CAPTION_MEDIA_FIELDS = {
+    **SPOILER_MEDIA_FIELDS,
+    ContentType.DOCUMENT: "document",
+    ContentType.AUDIO: "audio",
+    ContentType.VOICE: "voice",
+}
 
 class MessageDispatcher:
     """
@@ -21,6 +28,7 @@ class MessageDispatcher:
     - default: copy_message (new caption + entities if changed)
     - text message with changed text: send_message (copy can't replace text)
     - forced spoiler the user didn't set: send_photo/video/animation (copy has no has_spoiler)
+    - caption changed to empty: send_<media> by file_id (copy treats caption="" as "keep the original")
     """
     def __init__(self, bot: Bot, chatId: int):
         self.bot = bot
@@ -63,17 +71,22 @@ class MessageDispatcher:
 
     def _build(self, message: Message, newText: Optional[TextContent], forceSpoiler: bool):
         contentType = message.content_type
-        field = SPOILER_MEDIA_FIELDS.get(contentType)
-        if forceSpoiler and field and not message.has_media_spoiler:
+        field = CAPTION_MEDIA_FIELDS.get(contentType)
+        canSpoiler = contentType in SPOILER_MEDIA_FIELDS
+        addSpoiler = forceSpoiler and canSpoiler and not message.has_media_spoiler
+        clearCaption = newText is not None and not newText.text
+        if field and (addSpoiler or clearCaption):
             caption = newText if newText is not None else originalText(message)
             media = message.photo[-1] if field == "photo" else getattr(message, field)
-            return getattr(self.bot, f"send_{field}"), {
+            params = {
                 field: media.file_id,
-                "has_spoiler": True,
                 "caption": caption.text or None,
                 "caption_entities": caption.entities,
-                "show_caption_above_media": message.show_caption_above_media,
             }
+            if canSpoiler:
+                params["has_spoiler"] = forceSpoiler or bool(message.has_media_spoiler)
+                params["show_caption_above_media"] = message.show_caption_above_media
+            return getattr(self.bot, f"send_{field}"), params
 
         if contentType == ContentType.TEXT and newText is not None and newText.text:
             previewOff = message.link_preview_options and message.link_preview_options.is_disabled

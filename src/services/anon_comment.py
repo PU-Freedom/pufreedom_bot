@@ -1,4 +1,3 @@
-import html
 from dataclasses import dataclass
 from typing import Optional, Tuple
 from aiogram import Bot
@@ -127,18 +126,19 @@ class AnonCommentService:
             chat_id=settings.DISCUSSION_GROUP_ID
         )
 
-        if isInGroup:
-            await self._deleteQuietly(message)
-
         try:
             canEdit = canEditType(message.content_type)
             keyboard = buildCommentActionsKeyboard(canEdit=canEdit)
-            result = await self.groupDispatcher.send(
-                message,
-                replyParams=replyParams,
-                newText=args.comment,
-                replyMarkup=keyboard,
-            )
+            try:
+                result = await self.groupDispatcher.send(
+                    message,
+                    replyParams=replyParams,
+                    newText=args.comment,
+                    replyMarkup=keyboard,
+                )
+            finally:
+                if isInGroup:
+                    await self._deleteQuietly(message)
 
             await self.commentMappingRepo.create(
                 userId=user.id,
@@ -151,7 +151,7 @@ class AnonCommentService:
             logger.info(f"[ANON] comment posted: groupMessageId={result.messageId}, threadId={threadId}")
 
             if replyToMessageId:
-                await self._notifyRepliedAnonAuthor(replyToMessageId, result.messageId, args.comment.text)
+                await self.notifyCommentAuthor(replyToMessageId, result.messageId, message.from_user.id)
 
             if not isInGroup:
                 confirmKeyboard = buildCommentActionsKeyboard(
@@ -266,35 +266,40 @@ class AnonCommentService:
         except Exception as e:
             logger.warning(f"[ANON] failed to delete user message {message.message_id}: {e}")
 
-    async def _notifyRepliedAnonAuthor(
-        self,
-        repliedToMessageId: int,
-        replyMessageId: int,
-        replyText: Optional[str]
-    ) -> None:
+    async def notifyCommentAuthor(self, repliedToMessageId: int, replyMessageId: int, replierId: int) -> None:
+        """forwards the whole reply (media, formatting, custom emoji) to the anon comment's author"""
         mapping = await self.commentMappingRepo.getByGroupMessageId(
             groupChatId=settings.DISCUSSION_GROUP_ID,
             groupMessageId=repliedToMessageId
         )
-        if not mapping:
+        if not mapping or mapping.userChatId == replierId:
             return
         commentLink = getMessageLink(settings.DISCUSSION_GROUP_ID, repliedToMessageId)
         replyLink = getMessageLink(settings.DISCUSSION_GROUP_ID, replyMessageId)
-        messageParts = [f'<i><b>💬 Someone replied to <a href="{commentLink}">your anonymous comment</a></b></i>']
-        if replyText:
-            preview = (replyText[:200] + "...") if len(replyText) > 200 else replyText
-            messageParts.append(f"\n<b>📝 Preview:</b>\n<blockquote>{html.escape(preview)}</blockquote>")
-        messageParts.append(f'\n<b><a href="{replyLink}">View reply</a></b>')
+        header = (
+            f'<i><b>💬 Someone replied to <a href="{commentLink}">your anonymous comment</a></b></i>\n'
+            f'<b><a href="{replyLink}">View in chat</a></b>'
+        )
+        replyParams = None
+        try:
+            forwarded = await self.bot.forward_message(
+                chat_id=mapping.userChatId,
+                from_chat_id=settings.DISCUSSION_GROUP_ID,
+                message_id=replyMessageId,
+            )
+            replyParams = ReplyParameters(message_id=forwarded.message_id)
+        except Exception as e:
+            logger.info(f"[ANON] could not forward reply {replyMessageId}, sending link only: {e}")
         try:
             await self.bot.send_message(
                 chat_id=mapping.userChatId,
-                text="\n".join(messageParts),
-                parse_mode="HTML",
-                disable_web_page_preview=True
+                text=header,
+                reply_parameters=replyParams,
+                disable_web_page_preview=True,
             )
-            logger.info(f"[ANON] notified author of comment {repliedToMessageId} about anon reply")
+            logger.info(f"[ANON] notified author of comment {repliedToMessageId} about reply {replyMessageId}")
         except Exception as e:
-            logger.warning(f"[ANON] failed to notify anon comment author {mapping.userId}: {e}")
+            logger.warning(f"[ANON] failed to notify comment author {mapping.userId}: {e}")
 
     async def _lookupThreadId(self, channelPostId: int) -> Optional[int]:
         mapping = await self.channelThreadRepo.getByChannelPostId(channelPostId)
